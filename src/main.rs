@@ -12,8 +12,11 @@ use std::path::PathBuf;
 fn main() -> eframe::Result {
     let initial = std::env::args_os().nth(1).map(PathBuf::from);
 
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/folio.png"))
+        .expect("bundled icon is a valid PNG");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(icon)
             .with_title("Folio")
             .with_app_id("folio")
             .with_inner_size([1280.0, 860.0])
