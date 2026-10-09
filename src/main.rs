@@ -5,6 +5,7 @@ mod highlight;
 mod mermaid;
 mod render;
 mod tree;
+mod viewer;
 
 use std::path::PathBuf;
 

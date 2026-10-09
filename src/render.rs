@@ -10,7 +10,7 @@ use egui::text::{LayoutJob, TextFormat};
 use egui::text_selection::LabelSelectionState;
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Label, Layout, Margin,
-    RichText, ScrollArea, Sense, Stroke, Ui, Vec2,
+    Rangef, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2, pos2,
 };
 
 use crate::doc::{self, Block, Document, Inline, ListItem, Style};
@@ -66,6 +66,7 @@ impl Palette {
 /// Things the user did inside the document that the app must act on.
 pub enum Action {
     OpenLink(String),
+    OpenDiagram { texture: TextureHandle, size: Vec2 },
 }
 
 /// Per-document caches that survive across frames. Cleared when the document changes.
@@ -82,6 +83,8 @@ pub struct Renderer<'a> {
     pub cache: &'a mut DocCache,
     pub mermaid: &'a mut MermaidRenderer,
     pub scroll_to_anchor: &'a mut Option<String>,
+    /// Horizontal extent wide content (diagrams) may grow into beyond the text column.
+    pub wide: Rangef,
     pub actions: Vec<Action>,
 }
 
@@ -264,6 +267,67 @@ impl Renderer<'_> {
             });
     }
 
+    /// Draws a rendered diagram, breaking out of the text column (up to `self.wide`) when it is
+    /// wider than the column. Clicking opens it in the zoomable viewer.
+    fn diagram(&mut self, ui: &mut Ui, texture: TextureHandle, size: Vec2) {
+        const PAD: f32 = 12.0;
+        let column = ui.available_width();
+        let image_width = size.x.min(self.wide.span() - 2.0 * PAD).max(1.0);
+        let image_size = size * (image_width / size.x);
+        let (slot, _) =
+            ui.allocate_exact_size(Vec2::new(column, image_size.y + 2.0 * PAD), Sense::hover());
+
+        let frame_width = (image_width + 2.0 * PAD).max(column);
+        let left = (slot.center().x - frame_width / 2.0)
+            .min(self.wide.max - frame_width)
+            .max(self.wide.min);
+        let frame = Rect::from_min_size(
+            pos2(left, slot.top()),
+            Vec2::new(frame_width, slot.height()),
+        );
+        let response = ui.interact(frame, ui.id().with(texture.id()), Sense::click());
+
+        let border = if response.hovered() {
+            self.palette.link
+        } else {
+            self.palette.border
+        };
+        let painter = ui.painter();
+        painter.rect(
+            frame,
+            CornerRadius::same(6),
+            self.palette.code_bg,
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
+        painter.image(
+            texture.id(),
+            Rect::from_center_size(frame.center(), image_size),
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::ZoomIn);
+            let hint = egui::WidgetText::from(
+                RichText::new("Click to zoom")
+                    .size(BODY_SIZE * 0.75)
+                    .color(self.palette.muted),
+            )
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                FontId::proportional(BODY_SIZE * 0.75),
+            );
+            let pos = frame.right_top() + Vec2::new(-hint.size().x - 10.0, 6.0);
+            ui.painter().galley(pos, hint, self.palette.muted);
+        }
+        if response.clicked() {
+            self.actions.push(Action::OpenDiagram { texture, size });
+        }
+    }
+
     fn mermaid(&mut self, ui: &mut Ui, source: &str) {
         match self.mermaid.get(source, self.dark) {
             Diagram::Pending => {
@@ -275,19 +339,7 @@ impl Renderer<'_> {
             Diagram::Ready { texture, size } => {
                 let texture = texture.clone();
                 let size = *size;
-                Frame::new()
-                    .fill(self.palette.code_bg)
-                    .stroke(Stroke::new(1.0, self.palette.border))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::same(12))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.vertical_centered(|ui| {
-                            let max = ui.available_width();
-                            let scale = (max / size.x).min(1.0);
-                            ui.add(egui::Image::new(&texture).fit_to_exact_size(size * scale));
-                        });
-                    });
+                self.diagram(ui, texture, size);
             }
             Diagram::Failed(error) => {
                 let error = error.clone();
@@ -389,7 +441,9 @@ impl Renderer<'_> {
         header: &[Vec<Inline>],
         rows: &[Vec<Vec<Inline>>],
     ) {
-        let columns = header.len().max(rows.iter().map(Vec::len).max().unwrap_or(0));
+        let columns = header
+            .len()
+            .max(rows.iter().map(Vec::len).max().unwrap_or(0));
         if columns == 0 {
             return;
         }
@@ -430,9 +484,8 @@ impl Renderer<'_> {
         });
         let minimum: Vec<f32> = natural.iter().map(|w| w.min(MIN_COL)).collect();
         let frame_margin = Margin::symmetric(12, 8);
-        let available = ui.available_width()
-            - frame_margin.sum().x
-            - GAP * (columns.saturating_sub(1)) as f32;
+        let available =
+            ui.available_width() - frame_margin.sum().x - GAP * (columns.saturating_sub(1)) as f32;
         let natural_total: f32 = natural.iter().sum();
         let minimum_total: f32 = minimum.iter().sum();
         let widths: Vec<f32> = if natural_total <= available {

@@ -454,11 +454,7 @@ fn assign_slugs(
                 let text = plain_text(inlines);
                 let base = slugify(&text);
                 let n = counts.entry(base.clone()).or_insert(0);
-                *slug = if *n == 0 {
-                    base
-                } else {
-                    format!("{base}-{n}")
-                };
+                *slug = if *n == 0 { base } else { format!("{base}-{n}") };
                 *n += 1;
                 outline.push(OutlineEntry {
                     level: *level,
@@ -483,7 +479,10 @@ mod tests {
 
     #[test]
     fn slugs_match_github() {
-        assert_eq!(slugify("6.2 The forms engine (Abbey)"), "62-the-forms-engine-abbey");
+        assert_eq!(
+            slugify("6.2 The forms engine (Abbey)"),
+            "62-the-forms-engine-abbey"
+        );
         assert_eq!(slugify("Step 1 — The \"up\""), "step-1--the-up");
     }
 

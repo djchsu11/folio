@@ -104,7 +104,9 @@ impl ThemedRenderer {
     fn new(dark: bool) -> Self {
         let palette = Palette::new(dark);
         let background = hex(palette.code_bg);
-        let resolved = Presentation::new().with_theme(theme(dark, &palette)).resolve();
+        let resolved = Presentation::new()
+            .with_theme(theme(dark, &palette))
+            .resolve();
         Self {
             renderer: Renderer::new().with_engine(resolved.materialize_engine(Engine::new())),
             policy: resolved.render_policy(),
@@ -298,11 +300,11 @@ mod tests {
                             .unwrap();
                         }
                         println!(
-                        "{} ok {}x{} in {:?}",
-                        path.display(),
-                        image.size[0],
-                        image.size[1],
-                        started.elapsed()
+                            "{} ok {}x{} in {:?}",
+                            path.display(),
+                            image.size[0],
+                            image.size[1],
+                            started.elapsed()
                         )
                     }
                     Err(error) => failures.push(format!("{}: {error}", path.display())),

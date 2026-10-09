@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use egui::{
     Align, CentralPanel, Color32, Key, KeyboardShortcut, Layout, Modifiers, Panel, PointerButton,
-    RichText, ScrollArea, Theme, Ui, ViewportCommand,
+    Rangef, RichText, ScrollArea, Theme, Ui, ViewportCommand,
 };
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
@@ -13,6 +13,7 @@ use crate::fonts::{self, FontCaps};
 use crate::mermaid::MermaidRenderer;
 use crate::render::{self, Action, DocCache, Palette, Renderer};
 use crate::tree::{self, Node};
+use crate::viewer::DiagramViewer;
 
 const MAX_CONTENT_WIDTH: f32 = 860.0;
 const RELOAD_DEBOUNCE: Duration = Duration::from_millis(80);
@@ -66,6 +67,7 @@ pub struct FolioApp {
     reload_at: Option<Instant>,
     rescan_at: Option<Instant>,
     status: Option<String>,
+    viewer: Option<DiagramViewer>,
 }
 
 impl FolioApp {
@@ -98,6 +100,7 @@ impl FolioApp {
             reload_at: None,
             rescan_at: None,
             status: None,
+            viewer: None,
         };
         if let Some(path) = initial {
             app.open_path(ctx, &path);
@@ -114,7 +117,10 @@ impl FolioApp {
                 self.navigate(ctx, first);
             }
         } else {
-            let in_root = self.root.as_ref().is_some_and(|root| path.starts_with(root));
+            let in_root = self
+                .root
+                .as_ref()
+                .is_some_and(|root| path.starts_with(root));
             if !in_root && let Some(parent) = path.parent() {
                 self.set_root(ctx, parent);
             }
@@ -181,6 +187,9 @@ impl FolioApp {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         ctx.send_viewport_cmd(ViewportCommand::Title(format!("{name} — Folio")));
+        if self.current.as_ref().is_none_or(|c| c.path != path) {
+            self.viewer = None;
+        }
         self.cache = DocCache::default();
         self.status = None;
         self.current = Some(OpenDoc {
@@ -211,10 +220,13 @@ impl FolioApp {
             {
                 self.reload_at = Some(now + RELOAD_DEBOUNCE);
             }
-            if event.kind.is_create() || event.kind.is_remove() || matches!(
-                event.kind,
-                notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
-            ) {
+            if event.kind.is_create()
+                || event.kind.is_remove()
+                || matches!(
+                    event.kind,
+                    notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+                )
+            {
                 self.rescan_at = Some(now + RESCAN_DEBOUNCE);
             }
         }
@@ -241,8 +253,13 @@ impl FolioApp {
     }
 
     fn handle_input(&mut self, ctx: &egui::Context) {
-        let dropped: Vec<PathBuf> =
-            ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
         if let Some(path) = dropped.first() {
             self.open_path(ctx, path);
         }
@@ -297,8 +314,7 @@ impl FolioApp {
     }
 
     fn pick_file(&mut self, ctx: &egui::Context) {
-        let mut dialog =
-            rfd::FileDialog::new().add_filter("Markdown", &["md", "markdown", "mdx"]);
+        let mut dialog = rfd::FileDialog::new().add_filter("Markdown", &["md", "markdown", "mdx"]);
         if let Some(root) = &self.root {
             dialog = dialog.set_directory(root);
         }
@@ -381,7 +397,11 @@ impl FolioApp {
                 {
                     self.show_outline = !self.show_outline;
                 }
-                let theme_icon = if ui.visuals().dark_mode { "☀" } else { "🌙" };
+                let theme_icon = if ui.visuals().dark_mode {
+                    "☀"
+                } else {
+                    "🌙"
+                };
                 if ui
                     .button(theme_icon)
                     .on_hover_text("Toggle theme (Ctrl+T)")
@@ -443,7 +463,14 @@ impl FolioApp {
             } else {
                 let needle = self.filter.trim().to_lowercase();
                 let root = self.root.clone().unwrap_or_default();
-                filtered_ui(ui, &self.tree, &root, &needle, current.as_deref(), &mut clicked);
+                filtered_ui(
+                    ui,
+                    &self.tree,
+                    &root,
+                    &needle,
+                    current.as_deref(),
+                    &mut clicked,
+                );
             }
         });
         if let Some(path) = clicked {
@@ -462,7 +489,11 @@ impl FolioApp {
                 ui.horizontal(|ui| {
                     ui.add_space((entry.level.saturating_sub(1)) as f32 * 12.0);
                     let text = RichText::new(&entry.text).size(13.0);
-                    let text = if entry.level == 1 { text.strong() } else { text };
+                    let text = if entry.level == 1 {
+                        text.strong()
+                    } else {
+                        text
+                    };
                     if ui.add(egui::Button::new(text).frame(false)).clicked() {
                         target = Some(entry.slug.clone());
                     }
@@ -492,7 +523,11 @@ impl FolioApp {
 
         let dark = ui.visuals().dark_mode;
         let palette = Palette::new(dark);
-        let base_dir = current.path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let base_dir = current
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
         let mut renderer = Renderer {
             palette: &palette,
             caps: self.caps,
@@ -501,6 +536,7 @@ impl FolioApp {
             cache: &mut self.cache,
             mermaid: &mut self.mermaid,
             scroll_to_anchor: &mut self.scroll_to_anchor,
+            wide: Rangef::EVERYTHING,
             actions: Vec::new(),
         };
 
@@ -509,6 +545,8 @@ impl FolioApp {
             .auto_shrink(false)
             .show(ui, |ui| {
                 let full = ui.available_width();
+                let left = ui.max_rect().left();
+                renderer.wide = Rangef::new(left + 24.0, left + full - 24.0);
                 let width = full.min(MAX_CONTENT_WIDTH) - 48.0;
                 let pad = ((full - width) / 2.0).max(24.0);
                 ui.add_space(28.0);
@@ -526,6 +564,9 @@ impl FolioApp {
         for action in actions {
             match action {
                 Action::OpenLink(url) => self.open_link(&ctx, &url),
+                Action::OpenDiagram { texture, size } => {
+                    self.viewer = Some(DiagramViewer::new(texture, size));
+                }
             }
         }
     }
@@ -570,7 +611,11 @@ impl FolioApp {
             }
             if let Some(status) = &self.status {
                 ui.separator();
-                ui.label(RichText::new(status).size(12.0).color(Color32::from_rgb(0xe0, 0x9c, 0x45)));
+                ui.label(
+                    RichText::new(status)
+                        .size(12.0)
+                        .color(Color32::from_rgb(0xe0, 0x9c, 0x45)),
+                );
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let zoom = ui.ctx().zoom_factor();
@@ -613,8 +658,18 @@ impl eframe::App for FolioApp {
             Color32::WHITE
         };
         CentralPanel::default()
-            .frame(egui::Frame::central_panel(ui.style()).fill(fill).inner_margin(0))
+            .frame(
+                egui::Frame::central_panel(ui.style())
+                    .fill(fill)
+                    .inner_margin(0),
+            )
             .show(ui, |ui| self.content(ui));
+
+        if let Some(viewer) = &mut self.viewer
+            && !viewer.show(&ctx, &Palette::new(ctx.theme() == Theme::Dark))
+        {
+            self.viewer = None;
+        }
     }
 }
 
