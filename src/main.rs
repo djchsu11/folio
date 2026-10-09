@@ -1,0 +1,29 @@
+mod app;
+mod doc;
+mod fonts;
+mod highlight;
+mod mermaid;
+mod render;
+mod tree;
+
+use std::path::PathBuf;
+
+fn main() -> eframe::Result {
+    let initial = std::env::args_os().nth(1).map(PathBuf::from);
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Folio")
+            .with_app_id("folio")
+            .with_inner_size([1280.0, 860.0])
+            .with_min_inner_size([520.0, 360.0])
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Folio",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::FolioApp::new(cc, initial)))),
+    )
+}
