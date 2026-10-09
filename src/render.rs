@@ -265,7 +265,7 @@ impl Renderer<'_> {
     }
 
     fn mermaid(&mut self, ui: &mut Ui, source: &str) {
-        match self.mermaid.get(source) {
+        match self.mermaid.get(source, self.dark) {
             Diagram::Pending => {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -276,7 +276,7 @@ impl Renderer<'_> {
                 let texture = texture.clone();
                 let size = *size;
                 Frame::new()
-                    .fill(Color32::WHITE)
+                    .fill(self.palette.code_bg)
                     .stroke(Stroke::new(1.0, self.palette.border))
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(Margin::same(12))
