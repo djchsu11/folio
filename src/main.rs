@@ -10,6 +10,7 @@ mod viewer;
 use std::path::PathBuf;
 
 fn main() -> eframe::Result {
+    highlight::warm_up();
     let initial = std::env::args_os().nth(1).map(PathBuf::from);
 
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/folio.png"))

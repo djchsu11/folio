@@ -62,6 +62,9 @@ pub struct FolioApp {
     mermaid: MermaidRenderer,
     scroll_to_anchor: Option<String>,
     watcher: Option<RecommendedWatcher>,
+    /// `watch()` walks the whole tree before it returns. That runs on a background thread so a
+    /// large folder cannot freeze the window long enough for the compositor to kill the process.
+    pending_watch: Option<Receiver<notify::Result<RecommendedWatcher>>>,
     fs_events: Receiver<notify::Result<notify::Event>>,
     fs_sender: std::sync::mpsc::Sender<notify::Result<notify::Event>>,
     reload_at: Option<Instant>,
@@ -89,12 +92,13 @@ impl FolioApp {
             current: None,
             back: Vec::new(),
             forward: Vec::new(),
-            show_sidebar: true,
-            show_outline: true,
+            show_sidebar: false,
+            show_outline: false,
             cache: DocCache::default(),
             mermaid: MermaidRenderer::new(ctx.clone()),
             scroll_to_anchor: None,
             watcher: None,
+            pending_watch: None,
             fs_events,
             fs_sender,
             reload_at: None,
@@ -112,7 +116,8 @@ impl FolioApp {
     fn open_path(&mut self, ctx: &egui::Context, path: &Path) {
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if path.is_dir() {
-            self.set_root(ctx, &path);
+            self.set_root(ctx, &path, true);
+            self.show_sidebar = true;
             if let Some(first) = default_document(&self.tree) {
                 self.navigate(ctx, first);
             }
@@ -122,29 +127,81 @@ impl FolioApp {
                 .as_ref()
                 .is_some_and(|root| path.starts_with(root));
             if !in_root && let Some(parent) = path.parent() {
-                self.set_root(ctx, parent);
+                // A single file only needs its own directory. Recursing from here would walk
+                // every subdirectory of the parent (often the whole home Documents tree).
+                self.set_root(ctx, parent, false);
+                self.show_sidebar = false;
             }
             self.navigate(ctx, path);
         }
     }
 
-    fn set_root(&mut self, ctx: &egui::Context, root: &Path) {
+    fn set_root(&mut self, ctx: &egui::Context, root: &Path, recursive: bool) {
         self.root = Some(root.to_path_buf());
         self.tree = tree::scan(root);
         self.filter.clear();
+        self.start_watcher(ctx, root, recursive);
+    }
+
+    fn start_watcher(&mut self, ctx: &egui::Context, root: &Path, recursive: bool) {
+        // Dropping a watcher sends a shutdown to its thread and waits. Do that before starting
+        // another walk so two recursive watches are not registered at once.
+        self.watcher = None;
+        self.pending_watch = None;
 
         let sender = self.fs_sender.clone();
         let repaint = ctx.clone();
-        self.watcher = notify::recommended_watcher(move |event| {
-            let _ = sender.send(event);
-            repaint.request_repaint();
-        })
-        .and_then(|mut watcher| {
-            watcher.watch(root, RecursiveMode::Recursive)?;
-            Ok(watcher)
-        })
-        .map_err(|e| self.status = Some(format!("Live reload unavailable: {e}")))
-        .ok();
+        let root = root.to_path_buf();
+        let mode = if recursive {
+            RecursiveMode::Recursive
+        } else {
+            RecursiveMode::NonRecursive
+        };
+        let (tx, rx) = channel();
+        let spawned = std::thread::Builder::new()
+            .name("folio-watch".into())
+            .spawn(move || {
+                let notify = repaint.clone();
+                let watcher = notify::recommended_watcher(move |event| {
+                    let _ = sender.send(event);
+                    notify.request_repaint();
+                })
+                .and_then(|mut watcher| {
+                    watcher.watch(&root, mode)?;
+                    Ok(watcher)
+                });
+                let _ = tx.send(watcher);
+                repaint.request_repaint();
+            })
+            .is_ok();
+        if spawned {
+            self.pending_watch = Some(rx);
+        } else {
+            self.status = Some("Live reload unavailable: failed to start watcher".into());
+        }
+    }
+
+    fn poll_watch(&mut self) {
+        let message = {
+            let Some(rx) = &self.pending_watch else {
+                return;
+            };
+            rx.try_recv()
+        };
+        match message {
+            Ok(Ok(watcher)) => {
+                self.watcher = Some(watcher);
+                self.pending_watch = None;
+            }
+            Ok(Err(error)) => {
+                self.status = Some(format!("Live reload unavailable: {error}"));
+                self.pending_watch = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.pending_watch = None;
+            }
+        }
     }
 
     fn navigate(&mut self, ctx: &egui::Context, path: PathBuf) {
@@ -629,6 +686,7 @@ impl FolioApp {
 impl eframe::App for FolioApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.poll_watch();
         self.mermaid.poll(&ctx);
         self.process_fs_events(&ctx);
         self.handle_input(&ctx);
@@ -652,11 +710,7 @@ impl eframe::App for FolioApp {
                 .show(ui, |ui| self.outline(ui));
         }
 
-        let fill = if ui.visuals().dark_mode {
-            Color32::from_rgb(0x17, 0x1a, 0x20)
-        } else {
-            Color32::WHITE
-        };
+        let fill = Palette::new(ui.visuals().dark_mode).page_bg;
         CentralPanel::default()
             .frame(
                 egui::Frame::central_panel(ui.style())

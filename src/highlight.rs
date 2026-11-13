@@ -21,6 +21,26 @@ fn theme(dark: bool) -> &'static Theme {
     }]
 }
 
+/// Languages pre-highlighted by [`warm_up`], most common first.
+const WARM_LANGUAGES: &[&str] = &[
+    "rust", "bash", "python", "js", "json", "yaml", "go", "c", "cpp", "cs", "java", "html", "css",
+    "sql",
+];
+
+/// syntect compiles each grammar's regexes on first use, which costs tens of milliseconds per
+/// language. Doing that on a background thread keeps the first code block from stalling a frame.
+pub fn warm_up() {
+    std::thread::Builder::new()
+        .name("highlight-warm-up".into())
+        .spawn(|| {
+            for lang in WARM_LANGUAGES {
+                highlight("x = 1\n", lang, false);
+            }
+            theme(true);
+        })
+        .expect("spawn highlight warm-up");
+}
+
 fn find_syntax(lang: &str) -> Option<&'static SyntaxReference> {
     // syntect's bundled grammars predate TypeScript and use file extensions as tokens.
     let token = match lang {

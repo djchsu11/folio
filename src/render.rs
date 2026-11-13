@@ -10,7 +10,8 @@ use egui::text::{LayoutJob, TextFormat};
 use egui::text_selection::LabelSelectionState;
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Label, Layout, Margin,
-    Rangef, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2, pos2,
+    Rangef, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, Ui, UiBuilder,
+    Vec2, pos2,
 };
 
 use crate::doc::{self, Block, Document, Inline, ListItem, Style};
@@ -20,8 +21,11 @@ use crate::mermaid::{Diagram, MermaidRenderer};
 
 pub const BODY_SIZE: f32 = 16.0;
 const LINE_SPACING: f32 = 1.55;
+/// Width of the gradient hinting that a table scrolls further in that direction.
+const OVERFLOW_FADE: f32 = 48.0;
 
 pub struct Palette {
+    pub page_bg: Color32,
     pub text: Color32,
     pub heading: Color32,
     pub muted: Color32,
@@ -37,6 +41,7 @@ impl Palette {
     pub fn new(dark: bool) -> Self {
         if dark {
             Self {
+                page_bg: Color32::from_rgb(0x17, 0x1a, 0x20),
                 text: Color32::from_rgb(0xd4, 0xd7, 0xdd),
                 heading: Color32::from_rgb(0xf2, 0xf4, 0xf8),
                 muted: Color32::from_rgb(0x8b, 0x93, 0xa1),
@@ -49,6 +54,7 @@ impl Palette {
             }
         } else {
             Self {
+                page_bg: Color32::WHITE,
                 text: Color32::from_rgb(0x24, 0x29, 0x2f),
                 heading: Color32::from_rgb(0x11, 0x14, 0x18),
                 muted: Color32::from_rgb(0x65, 0x6d, 0x76),
@@ -484,9 +490,21 @@ impl Renderer<'_> {
         });
         let minimum: Vec<f32> = natural.iter().map(|w| w.min(MIN_COL)).collect();
         let frame_margin = Margin::symmetric(12, 8);
-        let available =
-            ui.available_width() - frame_margin.sum().x - GAP * (columns.saturating_sub(1)) as f32;
         let natural_total: f32 = natural.iter().sum();
+        let chrome = frame_margin.sum().x + GAP * (columns.saturating_sub(1)) as f32;
+
+        // Like diagrams, wide tables break out of the text column (up to `self.wide`).
+        let column = ui.available_width();
+        let frame_width = (natural_total + chrome).min(self.wide.span()).max(column);
+        let available = frame_width - chrome;
+        let origin = ui.cursor().min;
+        let left = if frame_width > column {
+            (origin.x + (column - frame_width) / 2.0)
+                .min(self.wide.max - frame_width)
+                .max(self.wide.min)
+        } else {
+            origin.x
+        };
         let minimum_total: f32 = minimum.iter().sum();
         let widths: Vec<f32> = if natural_total <= available {
             natural
@@ -503,12 +521,16 @@ impl Renderer<'_> {
 
         let stripe = self.palette.inline_code_bg.gamma_multiply(0.5);
         let id = ui.next_auto_id();
+        let mut slot = ui.new_child(UiBuilder::new().id_salt(id).max_rect(Rect::from_min_size(
+            pos2(left, origin.y),
+            Vec2::new(frame_width, f32::INFINITY),
+        )));
         Frame::new()
             .stroke(Stroke::new(1.0, self.palette.border))
             .corner_radius(CornerRadius::same(6))
             .inner_margin(frame_margin)
-            .show(ui, |ui| {
-                ScrollArea::horizontal()
+            .show(&mut slot, |ui| {
+                let scroll = ScrollArea::horizontal()
                     .id_salt(id)
                     .auto_shrink([true, true])
                     .show(ui, |ui| {
@@ -553,7 +575,29 @@ impl Renderer<'_> {
                             }
                         }
                     });
+
+                let view = Rect::from_min_size(
+                    scroll.inner_rect.min,
+                    Vec2::new(scroll.inner_rect.width(), scroll.content_size.y),
+                );
+                let hidden_left = scroll.state.offset.x;
+                let hidden_right = scroll.content_size.x - view.width() - hidden_left;
+                for (hidden, toward_right) in [(hidden_left, false), (hidden_right, true)] {
+                    if hidden > 0.5 {
+                        let fade = OVERFLOW_FADE.min(view.width() / 3.0);
+                        let rect = if toward_right {
+                            Rect::from_x_y_ranges(
+                                view.right() - fade..=view.right(),
+                                view.y_range(),
+                            )
+                        } else {
+                            Rect::from_x_y_ranges(view.left()..=view.left() + fade, view.y_range())
+                        };
+                        edge_fade(ui.painter(), rect, self.palette.page_bg, toward_right);
+                    }
+                }
             });
+        ui.allocate_exact_size(Vec2::new(column, slot.min_rect().height()), Sense::hover());
     }
 
     /// Builds a single layout job for a run of inlines, returning the character ranges of links
@@ -705,6 +749,24 @@ fn code_job(text: &str, lang: &str, dark: bool, palette: &Palette) -> LayoutJob 
     }
     job.wrap.max_width = f32::INFINITY;
     job
+}
+
+/// Paints a horizontal gradient from transparent to `color`, opaque at the right edge when
+/// `toward_right`, otherwise at the left.
+fn edge_fade(painter: &egui::Painter, rect: Rect, color: Color32, toward_right: bool) {
+    let (left, right) = if toward_right {
+        (Color32::TRANSPARENT, color)
+    } else {
+        (color, Color32::TRANSPARENT)
+    };
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), left);
+    mesh.colored_vertex(rect.right_top(), right);
+    mesh.colored_vertex(rect.right_bottom(), right);
+    mesh.colored_vertex(rect.left_bottom(), left);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(mesh);
 }
 
 pub fn percent_decode(input: &str) -> String {

@@ -5,7 +5,7 @@ edition = "2024"
 description = "A fast, native Markdown reader"
 
 [dependencies]
-eframe = "0.36"
+eframe = { version = "0.36", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 egui = "0.36"
 egui_extras = { version = "0.36", features = ["file", "image", "svg"] }
 pulldown-cmark = { version = "0.13", default-features = false }

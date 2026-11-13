@@ -40,7 +40,7 @@ Exec=$BIN_DIR/folio %f
 Icon=folio
 Terminal=false
 Categories=Office;Viewer;
-MimeType=text/markdown;text/x-markdown;
+MimeType=text/markdown;text/x-markdown;inode/directory;
 Keywords=markdown;md;reader;viewer;mermaid;
 StartupWMClass=folio
 EOF
