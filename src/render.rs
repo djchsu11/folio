@@ -1,6 +1,8 @@
 //! Draws a parsed [`Document`] with egui.
 
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -9,10 +11,11 @@ use egui::epaint::text::VariationCoords;
 use egui::text::{LayoutJob, TextFormat};
 use egui::text_selection::LabelSelectionState;
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Label, Layout, Margin,
-    Rangef, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, Ui, UiBuilder,
-    Vec2, pos2,
+    Align, CollapsingHeader, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Label,
+    Layout, Margin, Rangef, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextureHandle,
+    Ui, UiBuilder, Vec2, pos2,
 };
+use egui::scroll_area::{DragScroll, ScrollAreaOutput, ScrollBarVisibility, ScrollSource};
 
 use crate::doc::{self, Block, Document, Inline, ListItem, Style};
 use crate::fonts::{self, FontCaps};
@@ -130,6 +133,11 @@ impl Renderer<'_> {
                 header,
                 rows,
             } => self.table(ui, aligns, header, rows),
+            Block::Details {
+                summary,
+                open,
+                blocks,
+            } => self.details(ui, summary, *open, blocks),
             Block::Rule => {
                 ui.add_space(BODY_SIZE * 0.4);
                 let width = ui.available_width();
@@ -146,6 +154,29 @@ impl Renderer<'_> {
                 );
             }
         }
+    }
+
+    fn details(&mut self, ui: &mut Ui, summary: &str, open: bool, blocks: &[Block]) {
+        Frame::new()
+            .fill(self.palette.code_bg)
+            .stroke(Stroke::new(1.0, self.palette.border))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                CollapsingHeader::new(
+                    RichText::new(summary)
+                        .strong()
+                        .size(BODY_SIZE)
+                        .color(self.palette.heading),
+                )
+                .id_salt(details_salt(summary, blocks))
+                .default_open(open)
+                .show(ui, |ui| {
+                    ui.add_space(BODY_SIZE * 0.35);
+                    self.blocks(ui, blocks, BlockSpacing::Normal);
+                });
+            });
     }
 
     fn heading(&mut self, ui: &mut Ui, level: u8, inlines: &[Inline], slug: &str) {
@@ -246,14 +277,7 @@ impl Renderer<'_> {
             .inner_margin(Margin::symmetric(14, 12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                    let copy = ui.add(
-                        egui::Button::new(RichText::new("Copy").size(BODY_SIZE * 0.75))
-                            .frame(false),
-                    );
-                    if copy.clicked() {
-                        ui.ctx().copy_text(text.to_owned());
-                    }
+                ui.horizontal(|ui| {
                     if !lang.is_empty() {
                         ui.label(
                             RichText::new(lang)
@@ -261,15 +285,22 @@ impl Renderer<'_> {
                                 .color(self.palette.muted),
                         );
                     }
-                    ui.with_layout(Layout::left_to_right(Align::TOP), |ui| {
-                        ScrollArea::horizontal()
-                            .id_salt(key)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                ui.add(Label::new(job).selectable(true).extend());
-                            });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let copy = ui.add(
+                            egui::Button::new(RichText::new("Copy").size(BODY_SIZE * 0.75))
+                                .frame(false),
+                        );
+                        if copy.clicked() {
+                            ui.ctx().copy_text(text.to_owned());
+                        }
                     });
                 });
+                ui.add_space(6.0);
+                // Not selectable: drag is reserved for horizontal pan (Copy is above).
+                let scroll = drag_pan_x(ui, key, |ui| {
+                    ui.add(Label::new((*job).clone()).selectable(false).extend());
+                });
+                paint_overflow_fades(ui, &scroll, self.palette.page_bg);
             });
     }
 
@@ -521,81 +552,61 @@ impl Renderer<'_> {
 
         let stripe = self.palette.inline_code_bg.gamma_multiply(0.5);
         let id = ui.next_auto_id();
+        let viewport_clip = ui.clip_rect();
         let mut slot = ui.new_child(UiBuilder::new().id_salt(id).max_rect(Rect::from_min_size(
             pos2(left, origin.y),
             Vec2::new(frame_width, f32::INFINITY),
         )));
+        slot.shrink_clip_rect(viewport_clip);
         Frame::new()
             .stroke(Stroke::new(1.0, self.palette.border))
             .corner_radius(CornerRadius::same(6))
             .inner_margin(frame_margin)
             .show(&mut slot, |ui| {
-                let scroll = ScrollArea::horizontal()
-                    .id_salt(id)
-                    .auto_shrink([true, true])
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(GAP, 0.0);
-                        for (r, row) in jobs.into_iter().enumerate() {
-                            let background = ui.painter().add(egui::Shape::Noop);
-                            let row_rect = ui
-                                .horizontal_top(|ui| {
-                                    for (c, (job, links)) in row.into_iter().enumerate() {
-                                        let width = widths[c];
-                                        let align = match aligns.get(c) {
-                                            Some(doc::Align::Center) => Align::Center,
-                                            Some(doc::Align::Right) => Align::Max,
-                                            _ => Align::Min,
-                                        };
-                                        ui.allocate_ui_with_layout(
-                                            Vec2::new(width, 0.0),
-                                            Layout::top_down(align),
-                                            |ui| {
-                                                ui.set_width(width);
-                                                ui.add_space(6.0);
-                                                self.rich_label(ui, job, &links);
-                                                ui.add_space(6.0);
-                                            },
-                                        );
-                                    }
-                                })
-                                .response
-                                .rect;
-                            let band = row_rect.expand2(Vec2::new(8.0, 0.0));
-                            if r == 0 {
-                                ui.painter().hline(
-                                    band.x_range(),
-                                    band.bottom(),
-                                    Stroke::new(1.0, self.palette.border),
-                                );
-                            } else if r % 2 == 0 {
-                                ui.painter().set(
-                                    background,
-                                    egui::Shape::rect_filled(band, CornerRadius::same(3), stripe),
-                                );
-                            }
+                ui.shrink_clip_rect(viewport_clip);
+                let scroll = drag_pan_x(ui, id, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(GAP, 0.0);
+                    for (r, row) in jobs.into_iter().enumerate() {
+                        let background = ui.painter().add(egui::Shape::Noop);
+                        let row_rect = ui
+                            .horizontal_top(|ui| {
+                                for (c, (job, links)) in row.into_iter().enumerate() {
+                                    let width = widths[c];
+                                    let align = match aligns.get(c) {
+                                        Some(doc::Align::Center) => Align::Center,
+                                        Some(doc::Align::Right) => Align::Max,
+                                        _ => Align::Min,
+                                    };
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(width, 0.0),
+                                        Layout::top_down(align),
+                                        |ui| {
+                                            ui.set_width(width);
+                                            ui.add_space(6.0);
+                                            self.rich_label_ex(ui, job, &links, false);
+                                            ui.add_space(6.0);
+                                        },
+                                    );
+                                }
+                            })
+                            .response
+                            .rect;
+                        let band = row_rect.expand2(Vec2::new(8.0, 0.0));
+                        if r == 0 {
+                            ui.painter().hline(
+                                band.x_range(),
+                                band.bottom(),
+                                Stroke::new(1.0, self.palette.border),
+                            );
+                        } else if r % 2 == 0 {
+                            ui.painter().set(
+                                background,
+                                egui::Shape::rect_filled(band, CornerRadius::same(3), stripe),
+                            );
                         }
-                    });
-
-                let view = Rect::from_min_size(
-                    scroll.inner_rect.min,
-                    Vec2::new(scroll.inner_rect.width(), scroll.content_size.y),
-                );
-                let hidden_left = scroll.state.offset.x;
-                let hidden_right = scroll.content_size.x - view.width() - hidden_left;
-                for (hidden, toward_right) in [(hidden_left, false), (hidden_right, true)] {
-                    if hidden > 0.5 {
-                        let fade = OVERFLOW_FADE.min(view.width() / 3.0);
-                        let rect = if toward_right {
-                            Rect::from_x_y_ranges(
-                                view.right() - fade..=view.right(),
-                                view.y_range(),
-                            )
-                        } else {
-                            Rect::from_x_y_ranges(view.left()..=view.left() + fade, view.y_range())
-                        };
-                        edge_fade(ui.painter(), rect, self.palette.page_bg, toward_right);
                     }
-                }
+                });
+                paint_overflow_fades(ui, &scroll, self.palette.page_bg);
             });
         ui.allocate_exact_size(Vec2::new(column, slot.min_rect().height()), Sense::hover());
     }
@@ -671,14 +682,25 @@ impl Renderer<'_> {
         format
     }
 
-    /// A selectable label whose link ranges are clickable.
+    /// A label whose link ranges are clickable. When `selectable` is false, drag is free for
+    /// parent horizontal pan (used inside wide tables/code).
     fn rich_label(
         &mut self,
         ui: &mut Ui,
         job: LayoutJob,
         links: &[(Range<usize>, String)],
     ) -> egui::Response {
-        let (pos, galley, mut response) = Label::new(job).selectable(true).layout_in_ui(ui);
+        self.rich_label_ex(ui, job, links, true)
+    }
+
+    fn rich_label_ex(
+        &mut self,
+        ui: &mut Ui,
+        job: LayoutJob,
+        links: &[(Range<usize>, String)],
+        selectable: bool,
+    ) -> egui::Response {
+        let (pos, galley, mut response) = Label::new(job).selectable(selectable).layout_in_ui(ui);
 
         if !links.is_empty()
             && let Some(hover) = response.hover_pos()
@@ -699,15 +721,65 @@ impl Renderer<'_> {
             }
         }
 
-        LabelSelectionState::label_text_selection(
-            ui,
-            &response,
-            pos,
-            galley,
-            self.palette.text,
-            Stroke::NONE,
-        );
+        if selectable {
+            LabelSelectionState::label_text_selection(
+                ui,
+                &response,
+                pos,
+                galley,
+                self.palette.text,
+                Stroke::NONE,
+            );
+        } else if ui.is_rect_visible(response.rect) {
+            // layout_in_ui does not paint; selection path did that before.
+            ui.painter()
+                .add(egui::epaint::TextShape::new(pos, galley, self.palette.text));
+        }
         response
+    }
+}
+
+/// Horizontal scroll area that pans by click-drag (no scrollbar).
+fn drag_pan_x<R>(
+    ui: &mut Ui,
+    id_salt: impl egui::AsIdSalt,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> ScrollAreaOutput<R> {
+    ScrollArea::horizontal()
+        .id_salt(id_salt)
+        .auto_shrink([true, true])
+        .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+        .scroll_source(ScrollSource {
+            scroll_bar: false,
+            drag: DragScroll::Always,
+            mouse_wheel: true,
+        })
+        .on_hover_cursor(CursorIcon::Grab)
+        .on_drag_cursor(CursorIcon::Grabbing)
+        .show(ui, add_contents)
+}
+
+fn paint_overflow_fades<R>(ui: &Ui, scroll: &ScrollAreaOutput<R>, page_bg: Color32) {
+    let view = Rect::from_min_size(
+        scroll.inner_rect.min,
+        Vec2::new(scroll.inner_rect.width(), scroll.content_size.y),
+    )
+    .intersect(ui.clip_rect());
+    if view.height() <= 1.0 {
+        return;
+    }
+    let hidden_left = scroll.state.offset.x;
+    let hidden_right = scroll.content_size.x - scroll.inner_rect.width() - hidden_left;
+    for (hidden, toward_right) in [(hidden_left, false), (hidden_right, true)] {
+        if hidden > 0.5 {
+            let fade = OVERFLOW_FADE.min(view.width() / 3.0);
+            let rect = if toward_right {
+                Rect::from_x_y_ranges(view.right() - fade..=view.right(), view.y_range())
+            } else {
+                Rect::from_x_y_ranges(view.left()..=view.left() + fade, view.y_range())
+            };
+            edge_fade(ui.painter(), rect, page_bg, toward_right);
+        }
     }
 }
 
@@ -749,6 +821,40 @@ fn code_job(text: &str, lang: &str, dark: bool, palette: &Palette) -> LayoutJob 
     }
     job.wrap.max_width = f32::INFINITY;
     job
+}
+
+fn details_salt(summary: &str, blocks: &[Block]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    summary.hash(&mut hasher);
+    blocks.len().hash(&mut hasher);
+    for block in blocks {
+        std::mem::discriminant(block).hash(&mut hasher);
+        match block {
+            Block::Code { lang, text } => {
+                lang.hash(&mut hasher);
+                text.hash(&mut hasher);
+            }
+            Block::Mermaid(text) => text.hash(&mut hasher),
+            Block::Paragraph(inlines) | Block::Heading { inlines, .. } => {
+                for inline in inlines {
+                    if let Inline::Text { text, .. } = inline {
+                        text.hash(&mut hasher);
+                    }
+                }
+            }
+            Block::Html(html) => html.hash(&mut hasher),
+            Block::Details {
+                summary,
+                blocks: inner,
+                ..
+            } => {
+                summary.hash(&mut hasher);
+                details_salt(summary, inner).hash(&mut hasher);
+            }
+            _ => {}
+        }
+    }
+    hasher.finish()
 }
 
 /// Paints a horizontal gradient from transparent to `color`, opaque at the right edge when

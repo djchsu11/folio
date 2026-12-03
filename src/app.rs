@@ -597,20 +597,28 @@ impl FolioApp {
             actions: Vec::new(),
         };
 
+        // Vertical-only + max_width: wide tables/diagrams paint outside the text column
+        // but must not grow a document-level horizontal scrollbar that fights table panning.
+        let panel_width = ui.available_width();
         ScrollArea::vertical()
             .id_salt(&current.path)
-            .auto_shrink(false)
+            .auto_shrink([false, false])
+            .max_width(panel_width)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
             .show(ui, |ui| {
                 let full = ui.available_width();
+                ui.set_max_width(full);
                 let left = ui.max_rect().left();
                 renderer.wide = Rangef::new(left + 24.0, left + full - 24.0);
                 let width = full.min(MAX_CONTENT_WIDTH) - 48.0;
                 let pad = ((full - width) / 2.0).max(24.0);
                 ui.add_space(28.0);
                 ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+                    ui.set_max_width(full);
                     ui.add_space(pad);
                     ui.vertical(|ui| {
                         ui.set_width(width);
+                        ui.set_max_width(width);
                         renderer.document(ui, &current.doc);
                     });
                 });

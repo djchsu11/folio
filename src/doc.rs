@@ -58,6 +58,12 @@ pub enum Block {
         rows: Vec<Vec<Vec<Inline>>>,
     },
     Rule,
+    /// A GitHub-style `<details>` section. Markdown between the tags becomes `blocks`.
+    Details {
+        summary: String,
+        open: bool,
+        blocks: Vec<Block>,
+    },
     Html(String),
 }
 
@@ -90,7 +96,7 @@ impl Document {
             | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
             | Options::ENABLE_GFM;
         let mut events = Parser::new_ext(source, options).peekable();
-        let mut blocks = parse_blocks(&mut events);
+        let mut blocks = fold_details(parse_blocks(&mut events));
 
         let mut outline = Vec::new();
         let mut slug_counts = HashMap::new();
@@ -414,6 +420,156 @@ fn skip_end(events: &mut Events<'_>) {
     }
 }
 
+/// Fold raw `<details>` / `</details>` HTML blocks into [`Block::Details`].
+///
+/// pulldown-cmark emits the open and close tags as HTML blocks and parses the
+/// Markdown between them normally — same shape GitHub uses.
+fn fold_details(blocks: Vec<Block>) -> Vec<Block> {
+    let mut out = Vec::new();
+    let mut iter = blocks.into_iter().peekable();
+    while let Some(block) = iter.next() {
+        match block {
+            Block::Html(html) => {
+                if let Some((summary, open)) = parse_details_open(&html) {
+                    let mut inner = Vec::new();
+                    let mut depth = 1usize;
+                    while depth > 0 {
+                        match iter.next() {
+                            Some(Block::Html(h)) if parse_details_open(&h).is_some() => {
+                                depth += 1;
+                                inner.push(Block::Html(h));
+                            }
+                            Some(Block::Html(h)) if is_details_close(&h) => {
+                                depth -= 1;
+                                if depth > 0 {
+                                    inner.push(Block::Html(h));
+                                }
+                            }
+                            Some(b) => inner.push(b),
+                            None => break,
+                        }
+                    }
+                    out.push(Block::Details {
+                        summary,
+                        open,
+                        blocks: fold_details(inner),
+                    });
+                } else if !is_details_close(&html) {
+                    out.push(Block::Html(html));
+                }
+            }
+            Block::Quote(inner) => out.push(Block::Quote(fold_details(inner))),
+            Block::List { start, items } => out.push(Block::List {
+                start,
+                items: items
+                    .into_iter()
+                    .map(|item| ListItem {
+                        checked: item.checked,
+                        blocks: fold_details(item.blocks),
+                    })
+                    .collect(),
+            }),
+            Block::Details {
+                summary,
+                open,
+                blocks,
+            } => out.push(Block::Details {
+                summary,
+                open,
+                blocks: fold_details(blocks),
+            }),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn is_details_close(html: &str) -> bool {
+    let trimmed = html.trim();
+    trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case("</details")
+}
+
+/// Parses a `<details…>` HTML block, returning `(summary text, open attribute)`.
+fn parse_details_open(html: &str) -> Option<(String, bool)> {
+    let trimmed = html.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 8 || !trimmed[..8].eq_ignore_ascii_case("<details") {
+        return None;
+    }
+    let after = &trimmed[8..];
+    // Next char must end the tag name: whitespace, `/`, or `>`.
+    let first = after.chars().next()?;
+    if !first.is_whitespace() && first != '>' && first != '/' {
+        return None;
+    }
+
+    let open = has_boolean_attr(trimmed, "open");
+    let summary = extract_summary(trimmed).unwrap_or_else(|| "Details".to_owned());
+    Some((summary, open))
+}
+
+fn has_boolean_attr(html: &str, name: &str) -> bool {
+    let lower: String = html
+        .chars()
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let name = name.to_ascii_lowercase();
+    for (idx, _) in lower.match_indices(&name) {
+        let before_ok = idx == 0
+            || lower
+                .as_bytes()
+                .get(idx - 1)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'<');
+        if !before_ok {
+            continue;
+        }
+        let after = &lower[idx + name.len()..];
+        let next = after.chars().next();
+        if next.is_none()
+            || matches!(next, Some(c) if c.is_whitespace() || c == '>' || c == '/')
+            || after.starts_with("=\"\"")
+            || after.starts_with("=''")
+            || after.starts_with("=open")
+            || after.starts_with("=\"open\"")
+            || after.starts_with("='open'")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_summary(html: &str) -> Option<String> {
+    let lower: String = html
+        .chars()
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let start = lower.find("<summary")?;
+    let after_open = html[start..].find('>')? + start + 1;
+    let end_rel = lower[after_open..].find("</summary>")?;
+    let raw = html[after_open..after_open + end_rel].trim();
+    let text = strip_tags(raw);
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn strip_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for c in input.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub fn plain_text(inlines: &[Inline]) -> String {
     let mut text = String::new();
     for inline in inlines {
@@ -462,7 +618,9 @@ fn assign_slugs(
                     slug: slug.clone(),
                 });
             }
-            Block::Quote(inner) => assign_slugs(inner, outline, counts),
+            Block::Quote(inner) | Block::Details { blocks: inner, .. } => {
+                assign_slugs(inner, outline, counts)
+            }
             Block::List { items, .. } => {
                 for item in items {
                     assign_slugs(&mut item.blocks, outline, counts);
@@ -524,5 +682,41 @@ mod tests {
         assert_eq!(aligns, &[Align::Left, Align::Right]);
         assert_eq!(header.len(), 2);
         assert_eq!(rows[0].len(), 2);
+    }
+
+    #[test]
+    fn details_wrap_markdown_body() {
+        let doc = Document::parse(
+            "Before\n\n<details><summary>KQL</summary>\n\n```kusto\nlet x = 1\n```\nTotals.\n\n</details>\n\nAfter\n",
+        );
+        assert!(matches!(doc.blocks[0], Block::Paragraph(_)));
+        let Block::Details {
+            summary,
+            open,
+            blocks,
+        } = &doc.blocks[1]
+        else {
+            panic!("expected details, got {:?}", doc.blocks[1])
+        };
+        assert_eq!(summary, "KQL");
+        assert!(!open);
+        assert!(matches!(blocks[0], Block::Code { .. }));
+        assert!(matches!(blocks[1], Block::Paragraph(_)));
+        assert!(matches!(doc.blocks[2], Block::Paragraph(_)));
+    }
+
+    #[test]
+    fn details_open_attribute() {
+        let doc = Document::parse(
+            "<details open>\n<summary>Shown</summary>\n\nHi\n\n</details>\n",
+        );
+        let Block::Details {
+            summary, open, ..
+        } = &doc.blocks[0]
+        else {
+            panic!("expected details")
+        };
+        assert_eq!(summary, "Shown");
+        assert!(open);
     }
 }
